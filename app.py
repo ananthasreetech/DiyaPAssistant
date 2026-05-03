@@ -23,6 +23,7 @@ from mutagen.mp3 import MP3
 import edge_tts
 import groq as groq_sdk
 import streamlit as st
+import streamlit.components.v1 as components
 from audio_recorder_streamlit import audio_recorder
 from dotenv import load_dotenv
 from langchain_community.tools.tavily_search import TavilySearchResults
@@ -98,11 +99,8 @@ _WHISPER_HALLUCINATIONS: set[str] = {
 }
 
 # Reject segments whose confidence (avg_logprob) is too low
-# -1.5 threshold: Chrome on Streamlit Cloud records WebM/Opus which Whisper
-# scores ~0.3 lower than WAV. -1.0 was rejecting valid speech. -1.5 still
-# blocks genuine silence/noise (which scores below -2.0).
-AVG_LOGPROB_THRESHOLD    = -1.5
-NO_SPEECH_PROB_THRESHOLD = 0.7   # raised from 0.45 — compressed audio scores higher
+AVG_LOGPROB_THRESHOLD  = -1.0   # log-prob below this → likely noise/hallucination
+NO_SPEECH_PROB_THRESHOLD = 0.45
 
 # ── Page Config & Strict Single-Screen CSS ────────────────────────────────────
 
@@ -460,7 +458,7 @@ def transcribe(audio_bytes: bytes) -> str:
                 return ""
 
         text = (getattr(result, "text", "") or "").strip()
-        if _is_hallucination(text):
+        if _has_non_ascii(text) or _is_hallucination(text):
             return ""
         return text
     finally:
@@ -632,7 +630,20 @@ if st.session_state.diya_state == "speaking" and st.session_state.playing_tts:
     except Exception:
         st.markdown("<p style='text-align:center;font-size:3rem;margin:0'>\U0001f50a</p>",
                     unsafe_allow_html=True)
-    st.audio(st.session_state.playing_tts, format="audio/mp3", autoplay=True)
+    # components.html with data: URI — bypasses /_stcore/media/ endpoint
+    # which Samsung Chrome mobile fails to load on Streamlit Cloud.
+    # data: URI is self-contained, no network request, always loads.
+    # Single sleep below means this iframe is created ONCE and never recreated.
+    _ab64 = st.session_state.get("audio_b64") or ""
+    if _ab64:
+        components.html(
+            f'<html><body style="margin:0;padding:0">'
+            f'<audio id="a" controls autoplay style="width:100%;height:44px">'
+            f'<source src="data:audio/mp3;base64,{_ab64}" type="audio/mp3"></audio>'
+            f'<script>document.getElementById("a").play().catch(function(){{}})</script>'
+            f'</body></html>',
+            height=54,
+        )
 else:
     try:
         st.image(AVATAR_IDLE.read_bytes(), use_container_width=True)
@@ -895,16 +906,16 @@ if audio_bytes and len(audio_bytes) > 8000:  # <8KB = silence/stale replay, skip
 #   React sees identical props → skips remounting the <audio> element.
 #   Audio plays uninterrupted through every 0.5s rerun.
 
+# Single sleep — iframe rendered once, plays to completion uninterrupted.
+# Streamlit Cloud keeps WebSocket alive during sleep at infrastructure level.
 if st.session_state.diya_state == "speaking" and st.session_state.speech_end_time:
     remaining = st.session_state.speech_end_time - time.time()
     if remaining > 0:
-        time.sleep(min(0.5, remaining))
-        st.rerun()
-    else:
-        st.session_state.diya_state      = "ready"
-        st.session_state.playing_tts     = None
-        st.session_state.audio_b64       = None
-        st.session_state.speech_end_time = None
-        st.session_state.avatar_stop_time= 0.0
-        st.session_state.recorder_key   += 1
-        st.rerun()
+        time.sleep(remaining)
+    st.session_state.diya_state      = "ready"
+    st.session_state.playing_tts     = None
+    st.session_state.audio_b64       = None
+    st.session_state.speech_end_time = None
+    st.session_state.avatar_stop_time= 0.0
+    st.session_state.recorder_key   += 1
+    st.rerun()
