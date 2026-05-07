@@ -9,6 +9,7 @@ import asyncio
 import base64
 import concurrent.futures
 import datetime
+import hashlib          # ← FIX-1: stale-audio deduplication
 import io
 import json
 import logging
@@ -76,6 +77,15 @@ SUMMARIZE_TRIGGERS: tuple[str, ...] = (
     "recap", "give me a recap", "what was said", "summarise",
 )
 
+# ── FIX-2: keywords that indicate multi-event sports queries ─────────────────
+# When these appear, we bump Tavily max_results to 5 AND fire a second
+# "all matches" supplementary search so every concurrent game is captured.
+_MULTI_EVENT_SPORTS_KW: list[str] = [
+    "ipl", "cricket", "match", "matches", "score", "scores",
+    "result", "results", "league", "tournament", "world cup",
+    "series", "fixture", "fixtures",
+]
+
 _WHISPER_HALLUCINATIONS: set[str] = {
     # Filler / silence artifacts
     "you", "uh", "um", "hmm", "hm", "ah", "oh", "i", "so", "well",
@@ -99,7 +109,7 @@ _WHISPER_HALLUCINATIONS: set[str] = {
 }
 
 # Reject segments whose confidence (avg_logprob) is too low
-AVG_LOGPROB_THRESHOLD  = -1.0   # log-prob below this → likely noise/hallucination
+AVG_LOGPROB_THRESHOLD    = -1.0   # log-prob below this → likely noise/hallucination
 NO_SPEECH_PROB_THRESHOLD = 0.45
 
 # ── Page Config & Strict Single-Screen CSS ────────────────────────────────────
@@ -192,6 +202,12 @@ for _k, _v in {
     "continuous":         False,
     "last_activity":      time.time(),
     "thinking_start_time": 0.0,
+    # ── FIX-1: track MD5 of last processed audio blob ──────────────────────
+    # Prevents the audio_recorder widget from re-triggering the pipeline
+    # with the same stale bytes after a barge-in rerun, which caused:
+    #   • the new response to have no voice (audio_b64 cleared mid-rerun)
+    #   • an infinite "thinking → speaking → thinking" loop
+    "last_audio_hash":    None,
 }.items():
     if _k not in st.session_state:
         st.session_state[_k] = _v
@@ -553,9 +569,18 @@ def synthesize(text: str) -> tuple[bytes, float, float]:
 def should_search(q: str) -> bool:
     return any(kw in q.lower() for kw in SEARCH_KEYWORDS)
 
-def web_search(query: str) -> str:
+# ── FIX-2: multi-match sports search ──────────────────────────────────────────
+def _is_multi_event_sports_query(q: str) -> bool:
+    """True when the query is about sports events that can run concurrently
+    (e.g. IPL day with two matches, double-header, tournament round)."""
+    ql = q.lower()
+    return any(kw in ql for kw in _MULTI_EVENT_SPORTS_KW)
+
+def web_search(query: str, max_results: int = 3) -> str:
+    """Run a Tavily search. max_results is now a parameter so callers can
+    request more results for high-density queries (e.g. multi-match sports)."""
     try:
-        tool    = TavilySearchResults(max_results=3)
+        tool    = TavilySearchResults(max_results=max_results)
         results = tool.invoke({"query": query})
         if not results: return ""
         parts = []
@@ -599,25 +624,13 @@ if _url and _url.startswith("http://") and not _url.startswith("http://localhost
     )
 
 # ── 1. Avatar ─────────────────────────────────────────────────────────────────
-# st.image(path.read_bytes()) uses Streamlit's media server — a separate HTTP
-# request, never embedded in the WebSocket frame. Works at any file size.
-#
-# ── 2. Audio ──────────────────────────────────────────────────────────────────
-# st.audio(same_bytes, autoplay=True):
-#   Streamlit hashes the bytes → stable media URL (/_stcore/media/abc123.mp3).
-#   React sees identical props on every keepalive rerun → skips remounting.
-#   The <audio> element is NEVER destroyed mid-playback → audio plays cleanly
-#   through all 0.5s keepalive reruns without restarting.
-#
-# st.video/st.audio: same bytes → same hash URL → React never remounts.
-# No iframe, no base64 in frame. Works on mobile.
 
 if st.session_state.diya_state == "speaking" and st.session_state.playing_tts:
     _show_idle = (st.session_state.avatar_stop_time > 0
                   and time.time() >= st.session_state.avatar_stop_time)
     try:
         if _show_idle:
-            st.image(AVATAR_IDLE.read_bytes(), use_container_width=True)
+            st.image(AVATAR_IDLE.read_bytes(), width='stretch')
         else:
             vid_bytes = AVATAR_TALKING.read_bytes() if AVATAR_TALKING.exists() else None
             if vid_bytes:
@@ -626,27 +639,35 @@ if st.session_state.diya_state == "speaking" and st.session_state.playing_tts:
             else:
                 img_bytes = AVATAR_SPEAKING.read_bytes() if AVATAR_SPEAKING.exists() \
                             else AVATAR_IDLE.read_bytes()
-                st.image(img_bytes, use_container_width=True)
+                st.image(img_bytes, width='stretch')
     except Exception:
         st.markdown("<p style='text-align:center;font-size:3rem;margin:0'>\U0001f50a</p>",
                     unsafe_allow_html=True)
-    # components.html with data: URI — bypasses /_stcore/media/ endpoint
-    # which Samsung Chrome mobile fails to load on Streamlit Cloud.
-    # data: URI is self-contained, no network request, always loads.
-    # Single sleep below means this iframe is created ONCE and never recreated.
+    # Blob URL audio — bypasses both /_stcore/media/ cookie issues AND
+    # CSP media-src restrictions that block data: URIs on Streamlit Cloud.
     _ab64 = st.session_state.get("audio_b64") or ""
     if _ab64:
         components.html(
-            f'<html><body style="margin:0;padding:0">'
-            f'<audio id="a" controls autoplay style="width:100%;height:44px">'
-            f'<source src="data:audio/mp3;base64,{_ab64}" type="audio/mp3"></audio>'
-            f'<script>document.getElementById("a").play().catch(function(){{}})</script>'
-            f'</body></html>',
+            f"""<html><body style="margin:0;padding:0;background:transparent">
+            <audio id="a" controls style="width:100%;height:44px"></audio>
+            <script>
+            (function(){{
+              var b64="{_ab64}";
+              var bin=atob(b64),bytes=new Uint8Array(bin.length);
+              for(var i=0;i<bin.length;i++)bytes[i]=bin.charCodeAt(i);
+              var blob=new Blob([bytes],{{type:"audio/mpeg"}});
+              var url=URL.createObjectURL(blob);
+              var a=document.getElementById("a");
+              a.src=url;
+              a.play().catch(function(){{}});
+            }})();
+            </script>
+            </body></html>""",
             height=54,
         )
 else:
     try:
-        st.image(AVATAR_IDLE.read_bytes(), use_container_width=True)
+        st.image(AVATAR_IDLE.read_bytes(), width='stretch')
     except Exception:
         st.markdown("<p style='text-align:center;font-size:3rem;margin:0'>\U0001f54e</p>",
                     unsafe_allow_html=True)
@@ -667,8 +688,6 @@ st.markdown(
     unsafe_allow_html=True,
 )
 
-# ── 3b. Audio is played via st.audio above in the avatar block. ──────────────
-
 # ── 4. Last message ───────────────────────────────────────────────────────────
 last_msg = "Tap the mic and speak!"
 if st.session_state.chat_history:
@@ -684,8 +703,6 @@ with _mc2:
             icon_size="3x",
             neutral_color="#2ecc71",
             recording_color="#ff7f50",
-            pause_threshold=2.0,
-            sample_rate=16000,
             key=f"recorder_{st.session_state.recorder_key}",
             auto_start=st.session_state.continuous,
         )
@@ -720,6 +737,7 @@ with _b2:
         st.session_state.diya_state      = "ready"
         st.session_state.recorder_key   += 1
         st.session_state.last_activity   = time.time()
+        st.session_state.last_audio_hash = None   # FIX-1: clear hash on full reset
         st.rerun()
 with _b3:
     if st.button("📋 Sum.", use_container_width=True):
@@ -746,11 +764,40 @@ with chat_area:
 
 # ── Processing pipeline (runs after layout renders) ───────────────────────────
 
+# ── FIX-1: Stale-audio deduplication ─────────────────────────────────────────
+# PROBLEM: After a barge-in, audio_recorder (same widget key, not incremented)
+# re-delivers the identical bytes on the very next rerun.  The pipeline fires a
+# second time, the barge-in guard clears audio_b64 DURING the rerun that just
+# rendered the iframe → new response plays no audio AND the cycle repeats
+# (thinking → speaking → thinking …).
+#
+# FIX: MD5-hash the raw audio blob.  If the hash matches the previous run's
+# hash, the bytes are stale — silently set audio_bytes = None so the rest of
+# the script (including the sleep block) runs normally.  A genuine new
+# recording will always have a different hash (different mic capture).
+if audio_bytes and len(audio_bytes) > 8000:
+    _incoming_hash = hashlib.md5(audio_bytes).hexdigest()
+    if _incoming_hash == st.session_state.last_audio_hash:
+        # Same bytes as last run → stale widget replay; drop silently
+        logging.debug("Stale audio replay detected (hash=%s), skipping.", _incoming_hash)
+        audio_bytes = None
+    else:
+        # Genuine new recording — stamp the hash before processing
+        st.session_state.last_audio_hash = _incoming_hash
+
 if audio_bytes and len(audio_bytes) > 8000:  # <8KB = silence/stale replay, skip
+    # Barge-in: user spoke while bot was speaking or thinking.
+    # Reset ALL audio/timing state so new pipeline starts clean.
+    if st.session_state.diya_state in ("speaking", "thinking"):
+        st.session_state.playing_tts      = None
+        st.session_state.audio_b64        = None
+        st.session_state.speech_end_time  = None
+        st.session_state.avatar_stop_time = 0.0
+        # Do NOT increment recorder_key on barge-in — causes stale replay loop
     st.session_state.last_activity        = time.time()
     st.session_state.diya_state           = "thinking"
     st.session_state.thinking_start_time  = time.time()
-    st.session_state.last_summary         = None   # clear summary on new interaction
+    st.session_state.last_summary         = None
 
     # 1. Transcribe — one automatic retry on connection errors
     user_query = ""
@@ -773,16 +820,12 @@ if audio_bytes and len(audio_bytes) > 8000:  # <8KB = silence/stale replay, skip
         st.session_state.diya_state    = "ready"
         st.session_state.recorder_key += 1
         st.rerun()
-        st.stop()  # never reached but guards against rerun not raising in all Streamlit versions
+        st.stop()
 
     if not user_query:
-        # Don't st.rerun() here — it clears the warning before user sees it.
-        # Just reset state and let the script end. Streamlit will show the
-        # warning and the next user interaction triggers a fresh rerun.
         st.warning("No speech detected — please tap the mic and try again.")
         st.session_state.diya_state    = "ready"
-        st.session_state.recorder_key += 1
-        st.stop()
+        st.rerun()
 
     # 2. Summarize intercept
     if any(t in user_query.lower() for t in SUMMARIZE_TRIGGERS):
@@ -821,7 +864,45 @@ if audio_bytes and len(audio_bytes) > 8000:  # <8KB = silence/stale replay, skip
     if should_search(user_query):
         with st.spinner("🔍 Searching the web..."):
             try:
-                result = web_search(user_query)
+                import datetime as _dt
+                _today     = _dt.date.today().strftime("%B %d %Y")
+                _yesterday = (_dt.date.today() - _dt.timedelta(days=1)).strftime("%B %d %Y")
+                _ref_date  = _yesterday if "yesterday" in user_query.lower() else _today
+                _q         = f"{user_query} {_ref_date}"
+
+                # ── FIX-2: Multi-match sports search ─────────────────────
+                # Single Tavily queries with max_results=3 surface only the
+                # top-ranked article, which usually covers just one game.
+                # For sports/cricket queries we:
+                #   a) raise max_results to 5 (catches more match articles)
+                #   b) fire a second "all matches <date>" query and merge
+                #      results — this ensures every concurrent game is found.
+                _is_sports = _is_multi_event_sports_query(user_query)
+                _max_r     = 5 if _is_sports else 3
+
+                result = web_search(_q, max_results=_max_r)
+
+                if _is_sports and result:
+                    # Supplementary query: explicitly ask for ALL matches that day
+                    # Detect the main sport/league for a more targeted query
+                    _sport_label = "IPL" if "ipl" in user_query.lower() else "cricket"
+                    _q2 = f"all {_sport_label} matches results {_ref_date}"
+                    result2 = web_search(_q2, max_results=3)
+                    if result2:
+                        # Merge — LLM sees both result sets and can cover all games
+                        result = (
+                            result
+                            + f"\n\n--- Additional search: all matches on {_ref_date} ---\n"
+                            + result2
+                        )
+
+                # Inject date context so LLM rejects stale results
+                if result:
+                    result = (
+                        f"[Today: {_today} | Yesterday: {_yesterday}]\n"
+                        f"IMPORTANT: Only use results dated {_today} or {_yesterday}. "
+                        f"Reject anything older.\n\n"
+                    ) + result
                 search_context = result or None
             except Exception:
                 search_context = None
@@ -836,7 +917,16 @@ if audio_bytes and len(audio_bytes) > 8000:  # <8KB = silence/stale replay, skip
     # 4. LLM response — simple sequential call, proven reliable across turns
     system = build_system_prompt()
     if search_context:
-        system += f"\n\nLive web search results:\n{search_context}"
+        system += (
+            f"\n\n⚠️ SEARCH RESULTS ACTIVE — HARD RULES:\n"
+            f"1. You MUST use ONLY the facts in the search results below.\n"
+            f"2. You MUST NOT add ANY information from your training data about this topic.\n"
+            f"3. If a fact is not in the search results, say you don't have that information.\n"
+            f"4. Do NOT mention players, scores, events or stats unless they appear verbatim below.\n"
+            f"5. If results are outdated or missing, say: 'I couldn't find current data on that.'\n"
+            f"6. If multiple matches or events are present in the results, mention ALL of them.\n"
+            f"\nLive web search results:\n{search_context}"
+        )
 
     response = ""
     _llm_error = None
@@ -881,33 +971,22 @@ if audio_bytes and len(audio_bytes) > 8000:  # <8KB = silence/stale replay, skip
     executor.shutdown(wait=False)
 
     # 7. Append to history and rerun.
-    # Compute audio_b64 ONCE here and store it — so the <audio> HTML src
-    # is identical on every keepalive rerun (browser won't restart playback).
     st.session_state.chat_history.append(HumanMessage(content=user_query))
     st.session_state.chat_history.append(AIMessage(content=response))
-    st.session_state.diya_state      = "speaking" if tts_bytes else "ready"
-    st.session_state.speech_end_time = (time.time() + tts_dur)    if tts_bytes else None
-    st.session_state.avatar_stop_time= (time.time() + tts_actual) if tts_bytes else 0.0
+    st.session_state.diya_state = "speaking" if tts_bytes else "ready"
     if tts_bytes:
         st.session_state.audio_b64 = base64.b64encode(tts_bytes).decode()
+        st.session_state.speech_end_time  = time.time() + tts_dur
+        st.session_state.avatar_stop_time = time.time() + tts_actual
     else:
-        st.session_state.audio_b64 = None
-    st.session_state.recorder_key   += 1
+        st.session_state.audio_b64        = None
+        st.session_state.speech_end_time  = None
+        st.session_state.avatar_stop_time = 0.0
+    # recorder_key NOT incremented — audio_recorder self-resets after delivering bytes.
     st.rerun()
 
-# ── Speaking state: chunked sleep — keeps WebSocket alive on mobile ───────────
-# WHY CHUNKED (not single sleep):
-#   time.sleep(N) blocks Streamlit's script runner. On mobile, Streamlit's
-#   WebSocket heartbeat stops. Browser drops connection after ~5s → state lost
-#   → infinite loop. 0.5s chunks send a UI delta every 0.5s = connection alive.
-#
-# WHY st.audio SURVIVES RERUNS:
-#   st.audio(same_bytes) sends the same Streamlit media hash URL to React.
-#   React sees identical props → skips remounting the <audio> element.
-#   Audio plays uninterrupted through every 0.5s rerun.
+# ── Speaking state: sleep until audio finishes ────────────────────────────────
 
-# Single sleep — iframe rendered once, plays to completion uninterrupted.
-# Streamlit Cloud keeps WebSocket alive during sleep at infrastructure level.
 if st.session_state.diya_state == "speaking" and st.session_state.speech_end_time:
     remaining = st.session_state.speech_end_time - time.time()
     if remaining > 0:
@@ -917,5 +996,7 @@ if st.session_state.diya_state == "speaking" and st.session_state.speech_end_tim
     st.session_state.audio_b64       = None
     st.session_state.speech_end_time = None
     st.session_state.avatar_stop_time= 0.0
-    st.session_state.recorder_key   += 1
+    # In continuous mode, increment key so new widget mounts with auto_start=True.
+    if st.session_state.continuous:
+        st.session_state.recorder_key += 1
     st.rerun()
