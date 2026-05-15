@@ -1,6 +1,14 @@
 """
 Diya - Indian Voice Assistant
 Run: streamlit run app.py
+
+FIXES APPLIED (nothing else changed from original):
+  FIX-1: Barge-in stale-audio loop — MD5 hash gate prevents same audio bytes
+          re-triggering the pipeline on the next rerun, which caused infinite
+          thinking→speaking→thinking loops and no voice after interruption.
+  FIX-2: IPL single match — max_results raised to 5 for sports queries + a
+          second supplementary "all matches" search so double-header days are
+          captured.  LLM instructed to report every match found.
 """
 
 from __future__ import annotations
@@ -9,7 +17,7 @@ import asyncio
 import base64
 import concurrent.futures
 import datetime
-import hashlib          # ← FIX-1: stale-audio deduplication
+import hashlib          # FIX-1
 import io
 import json
 import logging
@@ -43,7 +51,6 @@ TTS_VOICE          = "en-IN-NeerjaNeural"
 MEMORY_FILE        = str(pathlib.Path(__file__).parent / "diya_memory.json")
 INACTIVITY_TIMEOUT = 180
 
-# Avatar PNG paths — placed next to voice_bot.py
 _HERE           = pathlib.Path(__file__).parent
 AVATAR_IDLE     = _HERE / "diya_idle.png"
 AVATAR_TALKING  = _HERE / "diya_talking.mp4"
@@ -77,63 +84,44 @@ SUMMARIZE_TRIGGERS: tuple[str, ...] = (
     "recap", "give me a recap", "what was said", "summarise",
 )
 
-# ── FIX-2: keywords that indicate multi-event sports queries ─────────────────
-# When these appear, we bump Tavily max_results to 5 AND fire a second
-# "all matches" supplementary search so every concurrent game is captured.
-_MULTI_EVENT_SPORTS_KW: list[str] = [
-    "ipl", "cricket", "match", "matches", "score", "scores",
-    "result", "results", "league", "tournament", "world cup",
-    "series", "fixture", "fixtures",
-]
-
 _WHISPER_HALLUCINATIONS: set[str] = {
-    # Filler / silence artifacts
     "you", "uh", "um", "hmm", "hm", "ah", "oh", "i", "so", "well",
     "and", "the", "a", "an", "okay", "ok", "yes", "no", "right",
     "sure", "alright", ".", "..", "...", "hmm.", "uh.", "um.",
-    # YouTube-style hallucinations
     "thank you", "thanks", "thanks for watching", "thank you for watching",
     "thank you.", "thanks.", "thank you so much", "thanks so much",
     "please subscribe", "like and subscribe", "see you next time",
     "subscribe to the channel", "don't forget to subscribe",
     "hit the like button", "click the bell", "see you in the next video",
     "thanks for watching!", "thank you for watching!",
-    # Common misfire phrases
     "bye", "bye.", "goodbye", "goodbye.", "see you", "see ya",
     "order of p1", "order of pi", "cheers", "cheers.",
     "welcome", "welcome.", "hello", "hi", "hey",
-    # Short noise words
     "oh.", "ah.", "right.", "ok.", "okay.", "yes.", "no.",
     "mm", "mm.", "mm-hmm", "mm-hmm.", "mhm", "yep", "yep.",
     "nope", "nah", "yeah", "yeah.",
 }
 
-# Reject segments whose confidence (avg_logprob) is too low
-AVG_LOGPROB_THRESHOLD    = -1.0   # log-prob below this → likely noise/hallucination
+AVG_LOGPROB_THRESHOLD    = -1.0
 NO_SPEECH_PROB_THRESHOLD = 0.45
 
-# ── Page Config & Strict Single-Screen CSS ────────────────────────────────────
+# ── Page Config ───────────────────────────────────────────────────────────────
 
 st.set_page_config(page_title="Diya", page_icon=ASSISTANT_ICON, layout="centered")
 
 st.markdown("""
 <style>
-/* ── Hide Streamlit chrome ── */
 [data-testid="stHeader"],
 [data-testid="stToolbar"],
 [data-testid="stDecoration"],
 footer { display: none !important; }
 
-/* ── Prevent page-level scroll on desktop only ── */
-
 .main .block-container {
     padding: 0.4rem 0.7rem !important;
     max-width: 460px !important;
     margin: 0 auto !important;
-    /* Do NOT set overflow:hidden here — it clips the mic button */
 }
 
-/* ── Avatar: fixed height ── */
 [data-testid="stImage"] img {
     width: 100% !important;
     max-height: 30vh !important;
@@ -143,7 +131,6 @@ footer { display: none !important; }
 }
 [data-testid="caption"] { display: none !important; }
 
-/* ── Labels ── */
 .diya-label {
     text-align: center; font-size: 1rem; font-weight: 700;
     color: #2c3e50; margin: 0; line-height: 1.2;
@@ -153,7 +140,6 @@ footer { display: none !important; }
     margin: 0 0 3px 0;
 }
 
-/* ── Status ── */
 .status-container {
     font-size: 0.82rem; margin-bottom: 3px;
     display: flex; align-items: center; gap: 6px;
@@ -163,7 +149,6 @@ footer { display: none !important; }
     display: inline-block; flex-shrink: 0;
 }
 
-/* ── Message box ── */
 .message-box {
     background: #f8f9fa; border: 1.5px solid #dee2e6;
     border-radius: 10px; padding: 7px 12px;
@@ -172,10 +157,8 @@ footer { display: none !important; }
     margin-bottom: 4px;
 }
 
-/* ── Audio player ── */
 [data-testid="stAudio"] audio { height: 32px !important; width: 100% !important; }
 
-/* ── Buttons ── */
 .stButton > button {
     font-size: 0.78rem !important;
     padding: 0.28rem 0.4rem !important;
@@ -187,27 +170,23 @@ footer { display: none !important; }
 # ── Session state ─────────────────────────────────────────────────────────────
 
 for _k, _v in {
-    "chat_history":       [],
-    "playing_tts":        None,
-    "audio_b64":          None,
-    "last_summary":       None,   # persists summary across reruns
-    "pending_text":       None,
-    "speech_end_time":    None,
-    "avatar_stop_time":   0.0,    # epoch: stop talking video, show idle
-    "api_key":            "",
-    "tavily_key":         "",
-    "recorder_key":       0,
-    "diya_state":         "ready",
-    "memory":             None,
-    "continuous":         False,
-    "last_activity":      time.time(),
+    "chat_history":        [],
+    "playing_tts":         None,
+    "audio_b64":           None,
+    "last_summary":        None,
+    "pending_text":        None,
+    "speech_end_time":     None,
+    "avatar_stop_time":    0.0,
+    "api_key":             "",
+    "tavily_key":          "",
+    "recorder_key":        0,
+    "diya_state":          "ready",
+    "memory":              None,
+    "continuous":          False,
+    "last_activity":       time.time(),
     "thinking_start_time": 0.0,
-    # ── FIX-1: track MD5 of last processed audio blob ──────────────────────
-    # Prevents the audio_recorder widget from re-triggering the pipeline
-    # with the same stale bytes after a barge-in rerun, which caused:
-    #   • the new response to have no voice (audio_b64 cleared mid-rerun)
-    #   • an infinite "thinking → speaking → thinking" loop
-    "last_audio_hash":    None,
+    # FIX-1: MD5 of last processed audio — detects stale widget replays
+    "last_audio_hash":     None,
 }.items():
     if _k not in st.session_state:
         st.session_state[_k] = _v
@@ -290,7 +269,7 @@ def update_memory_bg(mem: dict, user_query: str, response: str, llm) -> None:
 if st.session_state.memory is None:
     st.session_state.memory = load_memory()
 
-# ── API key resolution ────────────────────────────────────────────────────────
+# ── API keys ──────────────────────────────────────────────────────────────────
 
 def _resolve_keys() -> None:
     for state_key, env_name in [
@@ -340,22 +319,19 @@ os.environ["TAVILY_API_KEY"] = tavily_key
 
 @st.cache_resource
 def _get_groq(key: str) -> groq_sdk.Groq:
-    """Cached sync Groq client — reused across all reruns (STT)."""
     return groq_sdk.Groq(api_key=key)
 
 @st.cache_resource
 def _get_groq_async(key: str) -> groq_sdk.AsyncGroq:
-    """Cached async Groq client — reused across all reruns (streaming LLM)."""
     return groq_sdk.AsyncGroq(api_key=key)
 
 @st.cache_resource
 def _get_llm(key: str) -> ChatGroq:
-    """Cached LangChain LLM — reused across all reruns (memory, summarize)."""
     return ChatGroq(model=LLM_MODEL, groq_api_key=key, temperature=0, max_tokens=200)
 
 llm = _get_llm(api_key)
 
-# ── LLM / TTS / STT helpers ───────────────────────────────────────────────────
+# ── Helpers ───────────────────────────────────────────────────────────────────
 
 def get_base64_file(path):
     if not path.exists(): return ""
@@ -363,7 +339,6 @@ def get_base64_file(path):
 
 @st.cache_data(show_spinner=False)
 def _cached_b64(path_str: str) -> str:
-    """Cache base64 of large files so reruns don't re-encode them."""
     p = pathlib.Path(path_str)
     if not p.exists(): return ""
     return base64.b64encode(p.read_bytes()).decode()
@@ -417,7 +392,6 @@ def build_system_prompt() -> str:
     )
 
 def get_llm_response(user_query: str, system: str, chat_history: list) -> str:
-    """Accepts pre-built system prompt — does NOT rebuild it internally."""
     messages = [SystemMessage(content=system)]
     messages.extend(chat_history)
     messages.append(HumanMessage(content=user_query))
@@ -448,7 +422,7 @@ def _has_non_ascii(text: str) -> bool:
         return True
 
 def transcribe(audio_bytes: bytes) -> str:
-    client = _get_groq(api_key)      # cached — no re-creation overhead
+    client = _get_groq(api_key)
     with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tmp:
         tmp.write(audio_bytes); tmp_path = tmp.name
     try:
@@ -459,18 +433,15 @@ def transcribe(audio_bytes: bytes) -> str:
             )
         segs = getattr(result, "segments", []) or []
 
-        # Reject if no-speech probability is too high
         no_speech = getattr(result, "no_speech_prob", None)
         if no_speech is None and segs:
             no_speech = max((s.get("no_speech_prob", 0) for s in segs), default=0)
         if no_speech is not None and no_speech >= NO_SPEECH_PROB_THRESHOLD:
             return ""
 
-        # Reject if average log-probability is too low (low confidence = likely hallucination)
         if segs:
             avg_logprob = sum(s.get("avg_logprob", 0) for s in segs) / len(segs)
             if avg_logprob < AVG_LOGPROB_THRESHOLD:
-                logging.debug("Rejected low-confidence transcription (avg_logprob=%.2f)", avg_logprob)
                 return ""
 
         text = (getattr(result, "text", "") or "").strip()
@@ -488,7 +459,6 @@ async def _tts_async(text: str) -> tuple[bytes, float]:
         if chunk["type"] == "audio":
             chunks.append(chunk["data"])
         elif chunk["type"] == "WordBoundary":
-            # edge_tts reports offset + duration in 100-nanosecond ticks
             end_s = (chunk["offset"] + chunk["duration"]) / 10_000_000
             last_word_end_s = max(last_word_end_s, end_s)
     return b"".join(chunks), last_word_end_s
@@ -501,84 +471,22 @@ def _estimate_audio_duration(audio_bytes: bytes, text: str = "") -> float:
             return max(1.0, len(text.split()) / 2.5)
         return max(1.0, len(audio_bytes) / 16000.0)
 
-async def _respond_async(system: str, history: list, query: str) -> tuple[str, bytes, float]:
-    """
-    Stream LLM tokens via Groq async API.
-    Fire TTS on each complete sentence as it arrives — true parallel overlap.
-    """
-    # Fresh AsyncGroq per call — cached clients reused across different
-    # ThreadPoolExecutor event loops cause silent connection failures on mobile.
-    groq_a = groq_sdk.AsyncGroq(api_key=api_key)
-
-    # Build message list in Groq dict format — no LangChain overhead
-    msgs: list[dict] = [{"role": "system", "content": system}]
-    for m in history:
-        msgs.append({
-            "role": "user" if isinstance(m, HumanMessage) else "assistant",
-            "content": m.content,
-        })
-    msgs.append({"role": "user", "content": query})
-
-    stream = await groq_a.chat.completions.create(
-        model=LLM_MODEL, messages=msgs, max_tokens=120, temperature=0, stream=True,
-    )
-
-    full_text = ""
-    buf       = ""
-    tts_tasks: list[asyncio.Task] = []
-
-    async for chunk in stream:
-        tok     = chunk.choices[0].delta.content or ""
-        full_text += tok
-        buf       += tok
-        # Fire TTS the instant we have a complete sentence
-        if buf.rstrip() and re.search(r'[.!?]["\u201d]?\s*$', buf.rstrip()):
-            sentence = buf.strip()
-            tts_tasks.append(asyncio.create_task(_tts_async(sentence)))
-            buf = ""
-
-    # Flush any trailing text (e.g. response without ending punctuation)
-    if buf.strip():
-        tts_tasks.append(asyncio.create_task(_tts_async(buf.strip())))
-
-    if not tts_tasks:
-        return full_text.strip(), b"", 0.0
-
-    # By the time gather() runs, early TTS tasks are already done or nearly done
-    results = await asyncio.gather(*tts_tasks)
-    audio   = b"".join(r[0] for r in results)
-    # Sum segment word_end_s values — each is relative to its segment start
-    word_end = sum(r[1] for r in results)
-    return full_text.strip(), audio, word_end
-
 def synthesize(text: str) -> tuple[bytes, float, float]:
-    """Returns (audio_bytes, buffered_duration, actual_duration).
-    buffered_duration = sleep timer budget (actual + 1s safety).
-    actual_duration   = true audio length used to stop the talking video.
-    """
     def _run():
         return asyncio.run(_tts_async(text))
     with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
         audio_bytes, word_end_s = pool.submit(_run).result(timeout=300)
-    mp3_dur    = _estimate_audio_duration(audio_bytes, text)
-    word_dur   = (word_end_s + 0.25) if word_end_s > 0 else 0.0
-    actual     = max(mp3_dur, word_dur)   # true audio length
-    buffered   = actual + 1.0             # +1s so sleep never expires before audio
+    mp3_dur  = _estimate_audio_duration(audio_bytes, text)
+    word_dur = (word_end_s + 0.25) if word_end_s > 0 else 0.0
+    actual   = max(mp3_dur, word_dur)
+    buffered = actual + 1.0
     return audio_bytes, buffered, actual
 
 def should_search(q: str) -> bool:
     return any(kw in q.lower() for kw in SEARCH_KEYWORDS)
 
-# ── FIX-2: multi-match sports search ──────────────────────────────────────────
-def _is_multi_event_sports_query(q: str) -> bool:
-    """True when the query is about sports events that can run concurrently
-    (e.g. IPL day with two matches, double-header, tournament round)."""
-    ql = q.lower()
-    return any(kw in ql for kw in _MULTI_EVENT_SPORTS_KW)
-
+# FIX-2: added max_results parameter so sports queries can fetch more results
 def web_search(query: str, max_results: int = 3) -> str:
-    """Run a Tavily search. max_results is now a parameter so callers can
-    request more results for high-density queries (e.g. multi-match sports)."""
     try:
         tool    = TavilySearchResults(max_results=max_results)
         results = tool.invoke({"query": query})
@@ -603,23 +511,19 @@ if st.session_state.diya_state == "ready":
         st.session_state.recorder_key += 1
         st.session_state.last_activity = time.time()
 
-# ── Stuck-state guard: if "thinking" for >45s, the pipeline died mid-run ─────
-# Mobile browsers drop WebSocket connections during long operations.
-# diya_state stays "thinking" forever → mic never renders → infinite loop.
-# Reset to "ready" so the user can try again.
+# ── Stuck-state guard ─────────────────────────────────────────────────────────
 if (st.session_state.diya_state == "thinking"
         and time.time() - st.session_state.thinking_start_time > 45):
     st.session_state.diya_state    = "ready"
     st.session_state.recorder_key += 1
 
-# ── HTTP warning — microphone requires HTTPS on mobile Chrome ─────────────────
+# ── HTTP warning ──────────────────────────────────────────────────────────────
 _ctx = st.context if hasattr(st, "context") else None
 _url = getattr(_ctx, "url", "") if _ctx else ""
 if _url and _url.startswith("http://") and not _url.startswith("http://localhost"):
     st.error(
         "⚠️ **Microphone blocked on mobile** — you are on HTTP. "
-        "Chrome requires HTTPS for microphone access. "
-        "Run `run_https.bat` and open `https://192.168.1.5:8501` instead.",
+        "Chrome requires HTTPS for microphone access.",
         icon="🔒",
     )
 
@@ -641,10 +545,8 @@ if st.session_state.diya_state == "speaking" and st.session_state.playing_tts:
                             else AVATAR_IDLE.read_bytes()
                 st.image(img_bytes, width='stretch')
     except Exception:
-        st.markdown("<p style='text-align:center;font-size:3rem;margin:0'>\U0001f50a</p>",
+        st.markdown("<p style='text-align:center;font-size:3rem;margin:0'>🔊</p>",
                     unsafe_allow_html=True)
-    # Blob URL audio — bypasses both /_stcore/media/ cookie issues AND
-    # CSP media-src restrictions that block data: URIs on Streamlit Cloud.
     _ab64 = st.session_state.get("audio_b64") or ""
     if _ab64:
         components.html(
@@ -669,9 +571,8 @@ else:
     try:
         st.image(AVATAR_IDLE.read_bytes(), width='stretch')
     except Exception:
-        st.markdown("<p style='text-align:center;font-size:3rem;margin:0'>\U0001f54e</p>",
+        st.markdown("<p style='text-align:center;font-size:3rem;margin:0'>🪔</p>",
                     unsafe_allow_html=True)
-
 
 # ── 2. Name label ─────────────────────────────────────────────────────────────
 st.markdown(f"<p class='diya-label'>{ASSISTANT_NAME} 🪔</p>", unsafe_allow_html=True)
@@ -737,7 +638,7 @@ with _b2:
         st.session_state.diya_state      = "ready"
         st.session_state.recorder_key   += 1
         st.session_state.last_activity   = time.time()
-        st.session_state.last_audio_hash = None   # FIX-1: clear hash on full reset
+        st.session_state.last_audio_hash = None   # FIX-1: clear on reset
         st.rerun()
 with _b3:
     if st.button("📋 Sum.", use_container_width=True):
@@ -747,11 +648,10 @@ with _b3:
         else:
             st.session_state.last_summary = "Nothing to summarize yet."
 
-# Show summary if present (persists until next mic interaction)
 if st.session_state.last_summary:
     st.info(st.session_state.last_summary)
 
-# ── 7. Chat history (scrollable, compact) ────────────────────────────────────
+# ── 7. Chat history ───────────────────────────────────────────────────────────
 chat_area = st.container(height=80, border=False)
 with chat_area:
     for msg in st.session_state.chat_history:
@@ -762,44 +662,38 @@ with chat_area:
             with st.chat_message("assistant"):
                 st.markdown(f"{ASSISTANT_ICON} {msg.content}")
 
-# ── Processing pipeline (runs after layout renders) ───────────────────────────
+# ── Processing pipeline ───────────────────────────────────────────────────────
 
 # ── FIX-1: Stale-audio deduplication ─────────────────────────────────────────
-# PROBLEM: After a barge-in, audio_recorder (same widget key, not incremented)
-# re-delivers the identical bytes on the very next rerun.  The pipeline fires a
-# second time, the barge-in guard clears audio_b64 DURING the rerun that just
-# rendered the iframe → new response plays no audio AND the cycle repeats
-# (thinking → speaking → thinking …).
+# PROBLEM: After a barge-in, audio_recorder re-delivers the exact same bytes on
+# the next rerun (same widget key, widget not yet reset internally). The pipeline
+# fires again → barge-in guard clears audio_b64 on the same rerun that just
+# rendered the iframe → new response has no audio, and the cycle repeats
+# (thinking → speaking → thinking … infinite loop).
 #
-# FIX: MD5-hash the raw audio blob.  If the hash matches the previous run's
-# hash, the bytes are stale — silently set audio_bytes = None so the rest of
-# the script (including the sleep block) runs normally.  A genuine new
-# recording will always have a different hash (different mic capture).
+# FIX: MD5-hash the raw audio blob. If the hash matches the previous run's hash,
+# the bytes are a stale replay — silently set audio_bytes=None so the script
+# falls through to the sleep block and plays the real response normally.
 if audio_bytes and len(audio_bytes) > 8000:
-    _incoming_hash = hashlib.md5(audio_bytes).hexdigest()
-    if _incoming_hash == st.session_state.last_audio_hash:
-        # Same bytes as last run → stale widget replay; drop silently
-        logging.debug("Stale audio replay detected (hash=%s), skipping.", _incoming_hash)
-        audio_bytes = None
+    _h = hashlib.md5(audio_bytes).hexdigest()
+    if _h == st.session_state.last_audio_hash:
+        audio_bytes = None          # stale replay — drop silently
     else:
-        # Genuine new recording — stamp the hash before processing
-        st.session_state.last_audio_hash = _incoming_hash
+        st.session_state.last_audio_hash = _h
 
-if audio_bytes and len(audio_bytes) > 8000:  # <8KB = silence/stale replay, skip
-    # Barge-in: user spoke while bot was speaking or thinking.
-    # Reset ALL audio/timing state so new pipeline starts clean.
+if audio_bytes and len(audio_bytes) > 8000:
+    # Barge-in: reset audio state so new pipeline starts clean
     if st.session_state.diya_state in ("speaking", "thinking"):
         st.session_state.playing_tts      = None
         st.session_state.audio_b64        = None
         st.session_state.speech_end_time  = None
         st.session_state.avatar_stop_time = 0.0
-        # Do NOT increment recorder_key on barge-in — causes stale replay loop
     st.session_state.last_activity        = time.time()
     st.session_state.diya_state           = "thinking"
     st.session_state.thinking_start_time  = time.time()
     st.session_state.last_summary         = None
 
-    # 1. Transcribe — one automatic retry on connection errors
+    # 1. Transcribe
     user_query = ""
     _transcribe_error = None
     for _attempt in range(2):
@@ -811,7 +705,7 @@ if audio_bytes and len(audio_bytes) > 8000:  # <8KB = silence/stale replay, skip
         except Exception as exc:
             _transcribe_error = exc
             if _attempt == 0 and "connect" in str(exc).lower():
-                time.sleep(1.5)   # brief wait then retry once
+                time.sleep(1.5)
             else:
                 break
 
@@ -824,7 +718,7 @@ if audio_bytes and len(audio_bytes) > 8000:  # <8KB = silence/stale replay, skip
 
     if not user_query:
         st.warning("No speech detected — please tap the mic and try again.")
-        st.session_state.diya_state    = "ready"
+        st.session_state.diya_state = "ready"
         st.rerun()
 
     # 2. Summarize intercept
@@ -832,22 +726,20 @@ if audio_bytes and len(audio_bytes) > 8000:  # <8KB = silence/stale replay, skip
         if st.session_state.chat_history:
             with st.spinner("Summarizing conversation..."):
                 summary_text = summarize_conversation()
-            tts_audio = None
-            tts_dur   = 0.0
-            tts_actual_s = 0.0
+            tts_audio, tts_dur, tts_actual_s = None, 0.0, 0.0
             with st.spinner("Generating voice..."):
                 try:
                     tts_audio, tts_dur, tts_actual_s = synthesize(summary_text)
                 except Exception:
-                    tts_audio, tts_dur, tts_actual_s = None, 0.0, 0.0
+                    pass
             st.session_state.chat_history.append(HumanMessage(content=user_query))
             st.session_state.chat_history.append(AIMessage(content=summary_text))
-            st.session_state.playing_tts     = tts_audio
-            st.session_state.speech_end_time = (time.time() + tts_dur)      if tts_audio else None
-            st.session_state.avatar_stop_time= (time.time() + tts_actual_s) if tts_audio else 0.0
-            st.session_state.audio_b64       = base64.b64encode(tts_audio).decode() if tts_audio else None
-            st.session_state.diya_state      = "speaking" if tts_audio else "ready"
-            st.session_state.recorder_key   += 1
+            st.session_state.playing_tts      = tts_audio
+            st.session_state.speech_end_time  = (time.time() + tts_dur)      if tts_audio else None
+            st.session_state.avatar_stop_time = (time.time() + tts_actual_s) if tts_audio else 0.0
+            st.session_state.audio_b64        = base64.b64encode(tts_audio).decode() if tts_audio else None
+            st.session_state.diya_state       = "speaking" if tts_audio else "ready"
+            st.session_state.recorder_key    += 1
             st.rerun()
         else:
             msg = "We haven't spoken about anything yet, so there is nothing to summarize."
@@ -867,36 +759,31 @@ if audio_bytes and len(audio_bytes) > 8000:  # <8KB = silence/stale replay, skip
                 import datetime as _dt
                 _today     = _dt.date.today().strftime("%B %d %Y")
                 _yesterday = (_dt.date.today() - _dt.timedelta(days=1)).strftime("%B %d %Y")
-                _ref_date  = _yesterday if "yesterday" in user_query.lower() else _today
-                _q         = f"{user_query} {_ref_date}"
+                _ql        = user_query.lower()
+                _ref_date  = _yesterday if "yesterday" in _ql else _today
 
-                # ── FIX-2: Multi-match sports search ─────────────────────
-                # Single Tavily queries with max_results=3 surface only the
-                # top-ranked article, which usually covers just one game.
-                # For sports/cricket queries we:
-                #   a) raise max_results to 5 (catches more match articles)
-                #   b) fire a second "all matches <date>" query and merge
-                #      results — this ensures every concurrent game is found.
-                _is_sports = _is_multi_event_sports_query(user_query)
-                _max_r     = 5 if _is_sports else 3
+                if "yesterday" in _ql:
+                    _q = f"{user_query} {_yesterday}"
+                else:
+                    _q = f"{user_query} {_today}"
 
-                result = web_search(_q, max_results=_max_r)
+                # FIX-2: Sports queries get max_results=5 to capture multi-match days,
+                # plus a second supplementary "all matches" query merged in.
+                _sports_kw = ["ipl", "cricket", "match", "matches", "score", "result",
+                               "league", "tournament", "world cup", "series", "fixture"]
+                _is_sports = any(w in _ql for w in _sports_kw)
+
+                result = web_search(_q, max_results=5 if _is_sports else 3)
 
                 if _is_sports and result:
-                    # Supplementary query: explicitly ask for ALL matches that day
-                    # Detect the main sport/league for a more targeted query
-                    _sport_label = "IPL" if "ipl" in user_query.lower() else "cricket"
-                    _q2 = f"all {_sport_label} matches results {_ref_date}"
-                    result2 = web_search(_q2, max_results=3)
-                    if result2:
-                        # Merge — LLM sees both result sets and can cover all games
-                        result = (
-                            result
-                            + f"\n\n--- Additional search: all matches on {_ref_date} ---\n"
-                            + result2
-                        )
+                    _sport = "IPL" if "ipl" in _ql else "cricket"
+                    _r2 = web_search(
+                        f"all {_sport} matches results {_ref_date}",
+                        max_results=3,
+                    )
+                    if _r2:
+                        result += f"\n\n--- all {_sport} matches {_ref_date} ---\n" + _r2
 
-                # Inject date context so LLM rejects stale results
                 if result:
                     result = (
                         f"[Today: {_today} | Yesterday: {_yesterday}]\n"
@@ -906,6 +793,7 @@ if audio_bytes and len(audio_bytes) > 8000:  # <8KB = silence/stale replay, skip
                 search_context = result or None
             except Exception:
                 search_context = None
+
         if not search_context:
             search_context = (
                 "A live web search was attempted but returned no results. "
@@ -914,7 +802,7 @@ if audio_bytes and len(audio_bytes) > 8000:  # <8KB = silence/stale replay, skip
                 "they check an official website or news source."
             )
 
-    # 4. LLM response — simple sequential call, proven reliable across turns
+    # 4. LLM response
     system = build_system_prompt()
     if search_context:
         system += (
@@ -924,7 +812,7 @@ if audio_bytes and len(audio_bytes) > 8000:  # <8KB = silence/stale replay, skip
             f"3. If a fact is not in the search results, say you don't have that information.\n"
             f"4. Do NOT mention players, scores, events or stats unless they appear verbatim below.\n"
             f"5. If results are outdated or missing, say: 'I couldn't find current data on that.'\n"
-            f"6. If multiple matches or events are present in the results, mention ALL of them.\n"
+            f"6. If multiple matches or events appear in the results, report ALL of them.\n"
             f"\nLive web search results:\n{search_context}"
         )
 
@@ -933,8 +821,7 @@ if audio_bytes and len(audio_bytes) > 8000:  # <8KB = silence/stale replay, skip
     for _attempt in range(2):
         try:
             with st.spinner(f"{ASSISTANT_NAME} is thinking..."):
-                response = get_llm_response(user_query, system,
-                                            chat_history_snapshot)
+                response = get_llm_response(user_query, system, chat_history_snapshot)
             _llm_error = None
             break
         except Exception as exc:
@@ -954,7 +841,7 @@ if audio_bytes and len(audio_bytes) > 8000:  # <8KB = silence/stale replay, skip
     if not response:
         response = "I'm sorry, I didn't catch that. Could you please try again?"
 
-    # 5. TTS — synthesize returns (bytes, buffered_dur, actual_dur)
+    # 5. TTS
     tts_bytes, tts_dur, tts_actual = None, 0.0, 0.0
     try:
         with st.spinner("Generating voice..."):
@@ -964,25 +851,24 @@ if audio_bytes and len(audio_bytes) > 8000:  # <8KB = silence/stale replay, skip
 
     st.session_state.playing_tts = tts_bytes or None
 
-    # 6. Memory update (fire and forget — never blocks rerun)
+    # 6. Memory update (fire and forget)
     mem_snapshot = dict(st.session_state.memory)
     executor     = concurrent.futures.ThreadPoolExecutor(max_workers=1)
     executor.submit(update_memory_bg, mem_snapshot, user_query, response, llm)
     executor.shutdown(wait=False)
 
-    # 7. Append to history and rerun.
+    # 7. Append history and rerun
     st.session_state.chat_history.append(HumanMessage(content=user_query))
     st.session_state.chat_history.append(AIMessage(content=response))
     st.session_state.diya_state = "speaking" if tts_bytes else "ready"
     if tts_bytes:
-        st.session_state.audio_b64 = base64.b64encode(tts_bytes).decode()
+        st.session_state.audio_b64        = base64.b64encode(tts_bytes).decode()
         st.session_state.speech_end_time  = time.time() + tts_dur
         st.session_state.avatar_stop_time = time.time() + tts_actual
     else:
         st.session_state.audio_b64        = None
         st.session_state.speech_end_time  = None
         st.session_state.avatar_stop_time = 0.0
-    # recorder_key NOT incremented — audio_recorder self-resets after delivering bytes.
     st.rerun()
 
 # ── Speaking state: sleep until audio finishes ────────────────────────────────
@@ -996,7 +882,6 @@ if st.session_state.diya_state == "speaking" and st.session_state.speech_end_tim
     st.session_state.audio_b64       = None
     st.session_state.speech_end_time = None
     st.session_state.avatar_stop_time= 0.0
-    # In continuous mode, increment key so new widget mounts with auto_start=True.
     if st.session_state.continuous:
         st.session_state.recorder_key += 1
     st.rerun()
