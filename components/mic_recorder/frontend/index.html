@@ -1,0 +1,222 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Diya microphone</title>
+  <style>
+    html, body { margin: 0; background: transparent; }
+    button {
+      width: 100%;
+      min-height: 52px;
+      border: 2px solid #2ecc71;
+      border-radius: 12px;
+      background: #ffffff;
+      color: #1f2937;
+      font: 700 1rem Arial, sans-serif;
+      cursor: pointer;
+      touch-action: manipulation;
+    }
+    button.recording {
+      border-color: #f97316;
+      background: #fff7ed;
+      color: #9a3412;
+    }
+  </style>
+</head>
+<body>
+  <button id="record-button" type="button">Tap to record</button>
+  <script>
+    const button = document.getElementById("record-button");
+    let args = {};
+    let mediaRecorder = null;
+    let audioChunks = [];
+    let recording = false;
+    let autoStartHandled = false;
+    let audioContext = null;
+    let analyser = null;
+    let analyserData = null;
+    let silenceTimer = null;
+    let maxDurationTimer = null;
+    let speechStarted = false;
+
+    function sendMessage(type, data) {
+      window.parent.postMessage(
+        Object.assign({ isStreamlitMessage: true, type: type }, data),
+        "*"
+      );
+    }
+
+    function setFrameHeight() {
+      sendMessage("streamlit:setFrameHeight", {
+        height: document.body.scrollHeight
+      });
+    }
+
+    function setComponentValue(value) {
+      sendMessage("streamlit:setComponentValue", {
+        value: value,
+        dataType: "json"
+      });
+    }
+
+    function encodeWav(audioBuffer) {
+      const channelCount = audioBuffer.numberOfChannels;
+      const frameCount = audioBuffer.length;
+      const bytesPerSample = 2;
+      const dataLength = frameCount * channelCount * bytesPerSample;
+      const buffer = new ArrayBuffer(44 + dataLength);
+      const view = new DataView(buffer);
+
+      function writeString(offset, text) {
+        for (let i = 0; i < text.length; i++) {
+          view.setUint8(offset + i, text.charCodeAt(i));
+        }
+      }
+
+      writeString(0, "RIFF");
+      view.setUint32(4, 36 + dataLength, true);
+      writeString(8, "WAVE");
+      writeString(12, "fmt ");
+      view.setUint32(16, 16, true);
+      view.setUint16(20, 1, true);
+      view.setUint16(22, channelCount, true);
+      view.setUint32(24, audioBuffer.sampleRate, true);
+      view.setUint32(28, audioBuffer.sampleRate * channelCount * bytesPerSample, true);
+      view.setUint16(32, channelCount * bytesPerSample, true);
+      view.setUint16(34, 16, true);
+      writeString(36, "data");
+      view.setUint32(40, dataLength, true);
+
+      let offset = 44;
+      for (let frame = 0; frame < frameCount; frame++) {
+        for (let channel = 0; channel < channelCount; channel++) {
+          const sample = Math.max(-1, Math.min(1, audioBuffer.getChannelData(channel)[frame]));
+          view.setInt16(offset, sample < 0 ? sample * 32768 : sample * 32767, true);
+          offset += bytesPerSample;
+        }
+      }
+      return buffer;
+    }
+
+    async function processRecording(blob) {
+      const audioContext = new (window.AudioContext || window.webkitAudioContext)();
+      const decoded = await audioContext.decodeAudioData(await blob.arrayBuffer());
+      const wavBuffer = encodeWav(decoded);
+      const bytes = new Uint8Array(wavBuffer);
+      let binary = "";
+      bytes.forEach((byte) => {
+        binary += String.fromCharCode(byte);
+      });
+      setComponentValue({
+        id: Date.now(),
+        format: "wav",
+        sample_rate: decoded.sampleRate,
+        sample_width: 2,
+        audio_base64: btoa(binary)
+      });
+      await audioContext.close();
+    }
+
+    async function startRecording() {
+      if (recording) return;
+      let stream;
+      try {
+        stream = await navigator.mediaDevices.getUserMedia({
+          audio: { channelCount: 1 }
+        });
+      } catch (error) {
+        button.textContent = "Microphone unavailable - tap to retry";
+        console.error("Unable to access microphone", error);
+        return;
+      }
+      mediaRecorder = new MediaRecorder(stream);
+      audioChunks = [];
+      speechStarted = false;
+      audioContext = new (window.AudioContext || window.webkitAudioContext)();
+      analyser = audioContext.createAnalyser();
+      analyser.fftSize = 2048;
+      analyserData = new Uint8Array(analyser.fftSize);
+      audioContext.createMediaStreamSource(stream).connect(analyser);
+      mediaRecorder.ondataavailable = (event) => {
+        if (event.data && event.data.size > 0) audioChunks.push(event.data);
+      };
+      mediaRecorder.onstop = async () => {
+        clearTimeout(silenceTimer);
+        clearTimeout(maxDurationTimer);
+        if (audioContext && audioContext.state !== "closed") {
+          await audioContext.close();
+        }
+        stream.getTracks().forEach((track) => track.stop());
+        recording = false;
+        button.classList.remove("recording");
+        button.textContent = args.start_prompt || "Tap to record";
+        try {
+          await processRecording(new Blob(audioChunks, { type: mediaRecorder.mimeType }));
+        } catch (error) {
+          button.textContent = "Recording failed - tap to retry";
+          console.error("Unable to process recording", error);
+        }
+      };
+      mediaRecorder.start();
+      recording = true;
+      button.classList.add("recording");
+      button.textContent = args.stop_prompt || "Tap to stop";
+      maxDurationTimer = setTimeout(stopRecording, (args.max_duration || 8) * 1000);
+      monitorSpeech();
+    }
+
+    function stopRecording() {
+      if (mediaRecorder && recording) {
+        recording = false;
+        mediaRecorder.stop();
+      }
+    }
+
+    function monitorSpeech() {
+      if (!recording || !analyser) return;
+      analyser.getByteTimeDomainData(analyserData);
+      let sumSquares = 0;
+      for (let i = 0; i < analyserData.length; i++) {
+        const centered = (analyserData[i] - 128) / 128;
+        sumSquares += centered * centered;
+      }
+      const rms = Math.sqrt(sumSquares / analyserData.length);
+
+      if (rms > 0.02) {
+        speechStarted = true;
+        clearTimeout(silenceTimer);
+        silenceTimer = null;
+      } else if (speechStarted && !silenceTimer) {
+        silenceTimer = setTimeout(
+          stopRecording,
+          (args.silence_timeout || 2.2) * 1000
+        );
+      }
+
+      requestAnimationFrame(monitorSpeech);
+    }
+
+    button.addEventListener("click", () => {
+      if (recording) stopRecording();
+      else startRecording();
+    });
+
+    window.addEventListener("message", (event) => {
+      if (event.data.type !== "streamlit:render") return;
+      args = event.data.args || {};
+      button.textContent = recording
+        ? (args.stop_prompt || "Tap to stop")
+        : (args.start_prompt || "Tap to record");
+      if (args.auto_start && !autoStartHandled) {
+        autoStartHandled = true;
+        startRecording();
+      }
+      setFrameHeight();
+    });
+
+    sendMessage("streamlit:componentReady", { apiVersion: 1 });
+    setFrameHeight();
+  </script>
+</body>
+</html>

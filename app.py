@@ -22,10 +22,10 @@ import time
 
 import groq as groq_sdk
 import streamlit as st
-from audio_recorder_streamlit import audio_recorder
 from dotenv import load_dotenv
 from langchain_core.messages import AIMessage, HumanMessage
 from langchain_groq import ChatGroq
+from components.mic_recorder import mic_recorder
 
 from config import (
     ASSISTANT_ICON,
@@ -177,14 +177,15 @@ st.markdown(
 _mc1, _mc2, _mc3 = st.columns([1, 1, 1])
 with _mc2:
     if st.session_state.diya_state == "ready":
-        audio_bytes = audio_recorder(
-            text="",
-            icon_size="3x",
-            neutral_color="#2ecc71",
-            recording_color="#ff7f50",
-            key=f"recorder_{st.session_state.recorder_key}",
+        audio = mic_recorder(
+            start_prompt="🟢 Tap to record",
+            stop_prompt="🟠 Tap to stop",
             auto_start=st.session_state.continuous,
+            silence_timeout=2.2,
+            max_duration=8.0,
+            key=f"recorder_{st.session_state.recorder_key}",
         )
+        audio_bytes = audio["bytes"] if audio else None
     else:
         state_icon = "🤔" if st.session_state.diya_state == "thinking" else "🔊"
         st.markdown(
@@ -196,7 +197,7 @@ with _mc2:
 
 st.markdown(
     "<p style='text-align:center;font-size:0.7rem;color:#aaa;margin:0 0 4px 0'>"
-    "Tap 🟢 to record · tap again to stop</p>",
+    "🟢 Tap to record · 🟠 Tap to stop</p>",
     unsafe_allow_html=True,
 )
 
@@ -246,7 +247,7 @@ with chat_area:
 # ── Processing pipeline ───────────────────────────────────────────────────────
 
 # ── FIX-1: Stale-audio deduplication ─────────────────────────────────────────
-# PROBLEM: After a barge-in, audio_recorder re-delivers the exact same bytes on
+# PROBLEM: After a barge-in, the mic recorder re-delivers the exact same bytes on
 # the next rerun (same widget key, widget not yet reset internally). The pipeline
 # fires again → barge-in guard clears audio_b64 on the same rerun that just
 # rendered the iframe → new response has no audio, and the cycle repeats

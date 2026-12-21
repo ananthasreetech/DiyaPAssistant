@@ -1,5 +1,7 @@
+import io
 import os
 import tempfile
+import wave
 
 import groq as groq_sdk
 
@@ -29,8 +31,21 @@ def _has_non_ascii(text: str) -> bool:
         return True
 
 
+def _wav_duration_seconds(audio_bytes: bytes) -> float:
+    try:
+        with wave.open(io.BytesIO(audio_bytes), "rb") as wav_file:
+            frame_rate = wav_file.getframerate()
+            if frame_rate <= 0:
+                return 0.0
+            return wav_file.getnframes() / frame_rate
+    except (EOFError, wave.Error):
+        return 0.0
+
+
 def transcribe(audio_bytes: bytes, api_key: str, client=None) -> str:
     if not audio_bytes:
+        return ""
+    if _wav_duration_seconds(audio_bytes) < 0.01:
         return ""
     client = client or groq_sdk.Groq(api_key=api_key)
     with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tmp:
