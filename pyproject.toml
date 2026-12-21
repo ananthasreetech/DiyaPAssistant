@@ -1,12 +1,16 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
 [project]
 name = "diya-bot"
 version = "0.1.0"
-description = "Add your description here"
+description = "A modular Streamlit voice assistant"
 readme = "README.md"
 requires-python = ">=3.13"
 dependencies = [
     "audio-recorder-streamlit>=0.0.10",
-    "edge-tts>=7.2.8",
+    "edge-tts>=7.4.2",
     "groq>=0.37.1",
     "langchain-community>=0.4.1",
     "langchain-core>=1.2.25",
@@ -14,8 +18,34 @@ dependencies = [
     "langchain-openai>=1.1.12",
     "langchain-sambanova>=1.1.0",
     "mutagen>=1.47.0",
+    "cryptography>=42.0.0",
     "python-dotenv>=1.2.2",
     "streamlit>=1.56.0",
     "streamlit-mic-recorder>=0.0.8",
     "tavily-python>=0.7.23",
 ]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0",
+    "ruff>=0.6",
+]
+
+[tool.setuptools]
+py-modules = ["app", "config"]
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["core*", "services*", "ui*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra"
+
+[tool.ruff]
+line-length = 100
+target-version = "py313"
+exclude = [".venv", "build", "dist"]
+
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F"]

@@ -1,15 +1,5 @@
-langchain-groq
-langchain-core
+-e .
 langchain-community
-langchain-sambanova
-langchain-openai
-audio-recorder-streamlit
-edge-tts
-groq
-python-dotenv
-tavily-python
-streamlit
-streamlit-mic-recorder
-mutagen
 
+langchain-sambanova
 

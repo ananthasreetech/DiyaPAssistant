@@ -1,90 +1,148 @@
+from __future__ import annotations
+
+import datetime
 import json
 import logging
-import datetime
 import os
+import tempfile
+from pathlib import Path
+from threading import RLock
+from typing import Any
+
 from config import MEMORY_FILE
 
-def _default_memory() -> dict:
+_MEMORY_LOCK = RLock()
+
+
+def _default_memory() -> dict[str, Any]:
     return {
-        "primary_user": None,  # LOCKED: The original owner
-        "current_speaker": None, # FLUID: Who is holding the mic right now?
-        "user_name": None,     # Legacy/Backup
-        "preferences": {}, 
-        "relationships": {}, 
-        "past_topics": [], 
-        "conversation_count": 0, 
-        "last_seen": None
+        "primary_user": None,
+        "current_speaker": None,
+        "user_name": None,
+        "preferences": {},
+        "relationships": {},
+        "past_topics": [],
+        "conversation_count": 0,
+        "last_seen": None,
     }
 
-def load_memory() -> dict:
+
+def load_memory(path: Path = MEMORY_FILE) -> dict[str, Any]:
     try:
-        if os.path.exists(MEMORY_FILE):
-            with open(MEMORY_FILE, "r", encoding="utf-8") as f:
-                data = json.load(f)
-            base = _default_memory()
-            base.update(data)
-            # Fallback for old memory files
-            if not base.get("current_speaker") and base.get("user_name"):
-                base["current_speaker"] = base["user_name"]
-            return base
-        else:
-            return _default_memory()
-    except Exception as e:
-        logging.warning(f"Could not load memory: {e}")
+        with _MEMORY_LOCK, path.open("r", encoding="utf-8") as memory_file:
+            data = json.load(memory_file)
+        if not isinstance(data, dict):
+            raise ValueError("Memory document must contain a JSON object")
+        memory = _default_memory()
+        memory.update(data)
+        if not memory.get("current_speaker") and memory.get("user_name"):
+            memory["current_speaker"] = memory["user_name"]
+        return memory
+    except FileNotFoundError:
+        return _default_memory()
+    except (OSError, ValueError, json.JSONDecodeError) as exc:
+        logging.warning("Could not load memory from %s: %s", path, exc)
         return _default_memory()
 
-def save_memory(mem: dict) -> None:
-    try:
-        parent = os.path.dirname(MEMORY_FILE)
-        if parent: os.makedirs(parent, exist_ok=True)
-        with open(MEMORY_FILE, "w", encoding="utf-8") as f:
-            json.dump(mem, f, indent=2, ensure_ascii=False)
-    except Exception as exc:
-        logging.warning("Could not save memory: %s", exc)
 
-def update_memory_bg(mem: dict, user_query: str, response: str, llm) -> None:
+def save_memory(memory: dict[str, Any], path: Path = MEMORY_FILE) -> None:
+    """Persist memory atomically to avoid leaving a truncated JSON file."""
+    temporary_path: str | None = None
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with _MEMORY_LOCK:
+            with tempfile.NamedTemporaryFile(
+                mode="w",
+                encoding="utf-8",
+                dir=path.parent,
+                prefix=f".{path.name}.",
+                suffix=".tmp",
+                delete=False,
+            ) as memory_file:
+                temporary_path = memory_file.name
+                json.dump(memory, memory_file, indent=2, ensure_ascii=False)
+                memory_file.flush()
+                os.fsync(memory_file.fileno())
+            os.replace(temporary_path, path)
+    except (OSError, TypeError, ValueError) as exc:
+        logging.warning("Could not save memory to %s: %s", path, exc)
+        if temporary_path:
+            try:
+                os.unlink(temporary_path)
+            except OSError:
+                pass
+
+
+def _safe_json(value: Any) -> str:
+    return json.dumps(value, ensure_ascii=False).replace("{", "(").replace("}", ")")
+
+
+def build_memory_context(memory: dict[str, Any]) -> str:
+    lines: list[str] = []
+    if memory.get("user_name"):
+        lines.append(f"User name: {memory['user_name']}")
+    if memory.get("preferences"):
+        lines.append(f"Known preferences: {_safe_json(memory['preferences'])}")
+    if memory.get("relationships"):
+        lines.append(f"Known relationships: {_safe_json(memory['relationships'])}")
+    recent_topics = memory.get("past_topics", [])[-8:]
+    if recent_topics:
+        lines.append(f"Topics discussed recently: {', '.join(recent_topics)}")
+    if memory.get("last_seen"):
+        lines.append(f"Last conversation: {memory['last_seen']}")
+    return "\n".join(lines)
+
+
+def _parse_updates(raw: str) -> dict[str, Any]:
+    cleaned = raw.strip()
+    if cleaned.startswith("```"):
+        cleaned = cleaned.removeprefix("```json").removeprefix("```")
+        cleaned = cleaned.removesuffix("```").strip()
+    updates = json.loads(cleaned)
+    if not isinstance(updates, dict):
+        raise ValueError("Memory update must be a JSON object")
+    return updates
+
+
+def update_memory_bg(
+    memory: dict[str, Any],
+    user_query: str,
+    response: str,
+    llm,
+    path: Path = MEMORY_FILE,
+) -> None:
     prompt = (
         "Extract NEW personal information, relationships, and topics from this conversation.\n"
-        "Already known: " + json.dumps(mem, ensure_ascii=False) + "\n"
+        "Already known: " + _safe_json(memory) + "\n"
         "User said: " + user_query + "\nAssistant said: " + response + "\n\n"
-        "Return ONLY a JSON object with keys: "
-        "user_name (string), preferences (dict), relationships (dict), past_topics (list).\n"
-        "CRITICAL RULES:\n"
-        "1. For user_name: Extract ONLY if explicitly stated clearly.\n"
-        "2. For relationships: ALWAYS extract if someone is introduced. Map the role to the name/title. "
-        "Examples: {'younger son': 'Unknown', 'elder sister': 'Unknown', 'guest': 'Global Tech CEO Mr. Nandak Kumar'}\n"
-        "3. For past_topics: Add brief topics discussed (e.g., 'introducing family members', 'greetings').\n"
-        "If nothing new, return exactly: {}"
+        "Return ONLY a JSON object with keys: user_name (string), preferences (dict), "
+        "relationships (dict), past_topics (list).\n"
+        "Only identify a user's name when explicitly stated. Do not invent identity or relationship details.\n"
+        "Add short conversation topics. If nothing is new, return exactly: {}"
     )
     try:
-        result = llm.invoke(prompt)
-        raw = result.content.strip().strip("```json").strip("```").strip()
-        updates = json.loads(raw)
-        
-        # Lock Primary User
-        if updates.get("user_name") and not mem.get("primary_user"):
-            mem["primary_user"] = updates["user_name"]
-            mem["current_speaker"] = updates["user_name"]
-        
-        # Logic to handle Current Speaker vs Relationships
-        # If the AI detects a relationship update (introducing a guest), switch current_speaker to that guest
-        if updates.get("relationships"):
-            # If a new relationship is added, assume we are talking to them now
-            for role, name in updates["relationships"].items():
-                # Simple heuristic: if a new person is introduced, they are the current speaker
-                if name != "Unknown" and name not in str(mem.get("relationships", {})):
-                     mem["current_speaker"] = name
-            mem.setdefault("relationships", {}).update(updates["relationships"])
-            
-        if updates.get("preferences"): mem.setdefault("preferences", {}).update(updates["preferences"])
-        
-        if updates.get("past_topics"):
-            existing = set(mem.get("past_topics", []))
-            for t in updates["past_topics"]:
-                if t not in existing: mem.setdefault("past_topics", []).append(t)
-                
-        mem["conversation_count"] += 1
-        mem["last_seen"] = datetime.datetime.now().strftime("%B %d, %Y %H:%M")
-        save_memory(mem)
+        updates = _parse_updates(llm.invoke(prompt).content)
+        name = updates.get("user_name")
+        if isinstance(name, str) and name.strip() and not memory.get("primary_user"):
+            memory["primary_user"] = name.strip()
+            memory["current_speaker"] = name.strip()
+            memory["user_name"] = name.strip()
+
+        for field in ("preferences", "relationships"):
+            values = updates.get(field)
+            if isinstance(values, dict):
+                memory.setdefault(field, {}).update(values)
+
+        topics = updates.get("past_topics")
+        if isinstance(topics, list):
+            existing = set(memory.get("past_topics", []))
+            for topic in topics:
+                if isinstance(topic, str) and topic.strip() and topic not in existing:
+                    memory.setdefault("past_topics", []).append(topic.strip())
+                    existing.add(topic.strip())
+
+        memory["conversation_count"] = int(memory.get("conversation_count", 0)) + 1
+        memory["last_seen"] = datetime.datetime.now().strftime("%B %d, %Y %H:%M")
+        save_memory(memory, path)
     except Exception as exc:
         logging.debug("Memory extraction skipped: %s", exc)

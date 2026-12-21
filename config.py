@@ -1,78 +1,55 @@
-import os
 from pathlib import Path
-from dotenv import load_dotenv
 
-# ── Paths ─────────────────────────────────────────────────────────────────────
-BASE_DIR = Path(__file__).parent
-MEMORY_FILE = str(BASE_DIR / "diya_memory.json")
+BASE_DIR = Path(__file__).resolve().parent
+MEMORY_FILE = BASE_DIR / "diya_memory.json"
 
-# ── Assistant Constants ───────────────────────────────────────────────────────
 ASSISTANT_NAME = "Diya"
 ASSISTANT_ICON = "🪔"
-# LLM_MODEL = "Meta-Llama-3.3-70B-Instruct"
-LLM_MODEL = "llama-3.3-70b-versatile"
+LLM_MODEL = "qwen/qwen3.8-27b"
 WHISPER_MODEL = "whisper-large-v3-turbo"
 TTS_VOICE = "en-IN-NeerjaNeural"
-# INACTIVITY_TIMEOUT = 180
+INACTIVITY_TIMEOUT = 180
+TIMEZONE_OFFSET_HOURS = 5.5
+ROLLING_WINDOW_SIZE = 6
 
-# ── Timezone Configuration ────────────────────────────────────────────────────
-# Force IST (Indian Standard Time) so greetings are always accurate for the user,
-# regardless of which timezone the Streamlit server is hosted in.
-TIMEZONE_OFFSET_HOURS = 5.5  # IST is UTC+5:30
+NO_SPEECH_PROB_THRESHOLD = 0.45
+AVG_LOGPROB_THRESHOLD = -1.0
 
-# ── Memory Settings ───────────────────────────────────────────────────────────
-# Number of last messages to send as context. 
-# Keeps token usage low (6 messages = ~3 full turns of conversation).
-ROLLING_WINDOW_SIZE = 6 
+WHISPER_HALLUCINATIONS = frozenset({
+    "you", "uh", "um", "hmm", "hm", "ah", "oh", "i", "so", "well",
+    "and", "the", "a", "an", "okay", "ok", "yes", "no", "right", "sure",
+    "alright", ".", "..", "...", "hmm.", "uh.", "um.", "thank you", "thanks",
+    "thanks for watching", "thank you for watching", "thank you.", "thanks.",
+    "thank you so much", "thanks so much", "please subscribe", "like and subscribe",
+    "see you next time", "subscribe to the channel", "don't forget to subscribe",
+    "hit the like button", "click the bell", "see you in the next video", "bye",
+    "bye.", "goodbye", "goodbye.", "see you", "see ya", "order of p1",
+    "order of pi", "cheers", "cheers.", "welcome", "welcome.", "hello", "hi",
+    "hey", "oh.", "ah.", "right.", "ok.", "okay.", "yes.", "no.", "mm",
+    "mm.", "mm-hmm", "mm-hmm.", "mhm", "yep", "yep.", "nope", "nah", "yeah",
+    "yeah.",
+})
 
-# ── Timeouts ─────────────────────────────────────────────────────────────────
-INACTIVITY_TIMEOUT = 60  # seconds before mic refresh
-
-# ── STT Filters ───────────────────────────────────────────────────────────────
-NO_SPEECH_PROB_THRESHOLD = 0.5
-_WHISPER_HALLUCINATIONS = {
-    "you", "thank you", "thanks", "thanks for watching", "thank you for watching",
-    "thank you.", "thanks.", "bye", "bye.", "goodbye", "goodbye.",
-    "please subscribe", "like and subscribe", "see you next time",
-    "uh", "um", "hmm", "hm", "ah", "oh", "order of p1", "order of pi", "i",
-    ".", "..", "...", "okay", "ok", "yes", "no", "right", "sure",
-    "alright", "so", "well", "and", "the", "a", "an",
-}
-
-# ── Search Triggers ───────────────────────────────────────────────────────────
-SEARCH_KEYWORDS = [
+SEARCH_KEYWORDS = (
     "latest", "recent", "today", "news", "current", "now", "trending",
-    "update", "released", "live", "price", "weather", "score",
-    "who is", "when did", "how much", "where is", "located", "place",
-    "election", "elections", "poll", "polls", "vote", "government",
-    "minister", "chief minister", "pm ", "mla", "mp ", "policy", "budget",
-    "ipl", "cricket", "match", "tournament", "world cup", "league",
-    "stock", "market", "sensex", "nifty", "rupee", "inflation", "gdp",
-    " rag", "rag ", "llm", "llm ", "large language model", "retrieval",
-    "augmented generation", "vector database", "embedding", "fine-tuning",
-    "transformer", "generative ai", "langchain", "openai", "anthropic",
-    "gemini", "gpt", "claude", "llama", "mistral",
-]
-
-SUMMARIZE_TRIGGERS = (
-    "summarize", "summary", "what have we discussed", "what did we talk",
-    "recap", "give me a recap", "what was said", "summarise",
+    "update", "released", "live", "price", "weather", "score", "who is",
+    "when did", "how much", "where is", "located", "place", "area", "city",
+    "address", "near", "directions", "location", "neighbourhood", "street",
+    "road", "locality", "pincode", "election", "elections", "when are", "poll",
+    "polls", "vote", "voting", "government", "minister", "chief minister", "cm ",
+    "pm ", "mla", "mp ", "policy", "budget", "scheme", "yojana", "act ", "bill ",
+    "law ", "party", "bjp", "congress", "aap", "dmk", "tmc", "shiv sena",
+    "assembly", "parliament", "lok sabha", "rajya sabha", "vidhan sabha", "ipl",
+    "cricket", "match", "tournament", "world cup", "league", "stock", "market",
+    "sensex", "nifty", "rupee", "inflation", "gdp", "interest rate", "rbi", "sebi",
+    " rag", "rag ", "rag,", "rag.", "r.a.g", " llm", "llm ", "llm,", "llm.",
+    "large language model", "retrieval", "augmented generation", "vector database",
+    "vectorless", "embedding", "fine-tuning", "transformer", "generative ai",
+    "langchain", "llamaindex", "openai", "anthropic", "hugging face", "gemini", "gpt",
+    "claude", "llama", "mistral",
 )
 
-# ── File Paths ───────────────────────────────────────────────────────────────
-MEMORY_FILE = "diya_memory.json"
-
-STATE_UI = {
-    "ready": ("🟢", "Ready — tap the mic to speak"),
-    "thinking": ("🟡", "Thinking..."),
-    "speaking": ("🔵", "Diya is speaking"),
-}
-
-# ── Env Loader ────────────────────────────────────────────────────────────────
-def load_environment():
-    load_dotenv()
-    return {
-        "sambanova": os.getenv("SAMBANOVA_API_KEY", "").strip(),
-        "groq": os.getenv("GROQ_API_KEY", "").strip(), # Kept for backward compatibility if needed
-        "tavily": os.getenv("TAVILY_API_KEY", "").strip()
-    }
+SUMMARIZE_TRIGGERS = (
+    "summarize", "summary", "what have we discussed", "what did we talk", "recap",
+    "give me a recap", "what was said", "summarise",
+)
